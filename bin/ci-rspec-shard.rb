@@ -1,25 +1,27 @@
 # frozen_string_literal: true
 
-require "zlib"
-
-# Deterministic example-level sharding for parallel in-VM RSpec workers.
+# Deterministic round-robin example-level sharding for parallel in-VM RSpec workers.
 #
 # Two modes:
 #   RSPEC_SHARD=idx/total
-#     Filters every loaded spec file's examples by Zlib.crc32(example.id) % total == idx.
+#     Assigns every loaded example sequentially (0, 1, 2, ...) in deterministic
+#     file+line order and keeps examples where (index % total) == idx.
 #   RSPEC_SHARD_LARGE=idx/total + RSPEC_LARGE_FILES_LIST=/path/to/list
-#     Only applies example-level sharding to files listed in RSPEC_LARGE_FILES_LIST;
+#     Applies round-robin sharding only to files listed in RSPEC_LARGE_FILES_LIST;
 #     every other passed file runs 100% of its examples on this worker.
 #
-# Hooks RSpec::Core::FilterManager#prune (which receives leaf RSpec::Core::Example
-# objects directly), avoiding deprecated metadata subhash filters and guaranteeing
-# that the union of 0/total..(total-1)/total is 100% of examples with zero drops.
+# Round-robin eliminates Poisson variance across workers (every worker gets
+# floor(E/N) or ceil(E/N) examples, and slow files spread 1-by-1 across every
+# worker) while guaranteeing 100% example parity with zero drops or duplicates.
 module CiRSpecShard
   class << self
     def install!
       shard_spec = ENV["RSPEC_SHARD"].to_s
       large_spec = ENV["RSPEC_SHARD_LARGE"].to_s
       return if shard_spec.empty? && large_spec.empty?
+
+      @counter = 0
+      @seen = {}
 
       if !shard_spec.empty?
         @mode = :all
@@ -39,7 +41,12 @@ module CiRSpecShard
         return true unless @large_files[rel]
       end
 
-      (Zlib.crc32(example.id) % @shard_total) == @shard_idx
+      key = example.id
+      return @seen[key] if @seen.key?(key)
+
+      idx = @counter
+      @counter += 1
+      @seen[key] = ((idx % @shard_total) == @shard_idx)
     end
 
     private

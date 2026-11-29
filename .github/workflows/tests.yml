@@ -243,7 +243,7 @@ jobs:
               'config/initializers/js-routes.rb', 'config/vite.json', 'config/vite/**',
               'config/currencies.json', 'lib/json_schemas/**', 'lib/tasks/**', 'Rakefile',
               'public/**', 'vendor/assets/**', 'patches/**', 'scripts/build_pages_tailwind.mjs',
-              'docker/base/**', 'docker/web/Dockerfile.test', '.github/workflows/tests.yml', 'bin/ci-test-asset-tasks',
+              'docker/base/**', 'docker/web/Dockerfile.test', 'bin/ci-test-asset-tasks',
               'package.json', 'package-lock.json', '.npmrc', 'tsconfig.json',
               'vite.config.ts', 'vite.config.widget.ts', 'postcss.config.js',
               'Gemfile.lock', '.ruby-version') }}
@@ -260,7 +260,7 @@ jobs:
           key: >-
             runner-pages-tailwind-v1-${{ runner.os }}-${{ hashFiles(
               'scripts/build_pages_tailwind.mjs', 'app/javascript/stylesheets/pages_tailwind.css',
-              'package.json', 'package-lock.json', 'patches/**', '.github/workflows/tests.yml', 'bin/ci-test-asset-tasks') }}
+              'package.json', 'package-lock.json', 'patches/**', 'bin/ci-test-asset-tasks') }}
       - run: bundle exec rails js:export
         env:
           RAILS_ENV: test
@@ -448,6 +448,11 @@ jobs:
           docker run -d --name minio -p 9000:9000 -p 9001:9001 \
             -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
             cgr.dev/chainguard/minio@sha256:bd014394a80898e68c149f2311fdf8d5a2c2f3bb2c33b9327ae6d02b4b065ae1 server /data --console-address ":9001" &
+          (
+            echo force-unsafe-io | sudo tee /etc/dpkg/dpkg.cfg.d/force-unsafe-io > /dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -yq --no-install-recommends imagemagick ffmpeg file > /dev/null
+          ) &
           status=0
           for job in $(jobs -p); do wait "$job" || status=1; done
           if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_PASSWORD" ]; then
@@ -541,6 +546,7 @@ jobs:
               DYNAMODB_TABLE_PREFIX="test_${i}_" \
               MINITEST_SHARD="${i}/16" \
               RUBY_YJIT_ENABLE=1 \
+              DISABLE_SPRING=1 \
               RAILS_DISABLE_TEST_LOG=true \
               CI=true \
               bundle exec rails test > "/tmp/minitest_logs/shard_${i}.log" 2>&1
@@ -583,8 +589,8 @@ jobs:
     strategy:
       fail-fast: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
       matrix:
-        ci_node_total: [4]
-        ci_node_index: [0, 1, 2, 3]
+        ci_node_total: [6]
+        ci_node_index: [0, 1, 2, 3, 4, 5]
     env:
       COMPOSE_FILE: docker/docker-compose-test-and-ci.yml:docker/docker-compose-ci-runner.yml
       COMPOSE_PROJECT_NAME: fast_${{ matrix.ci_node_index }}
@@ -614,7 +620,7 @@ jobs:
           SUITE: fast
           SHARD_INDEX: ${{ matrix.ci_node_index }}
           SHARD_TOTAL: ${{ matrix.ci_node_total }}
-          WORKERS_PER_VM: 12
+          WORKERS_PER_VM: 16
 
   test_slow:
     name: Test Slow ${{ matrix.ci_node_index }}${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && ' (internal PR noop)' || '' }}
@@ -627,8 +633,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ci_node_total: [8]
-        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7]
+        ci_node_total: [12]
+        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     env:
       COMPOSE_FILE: docker/docker-compose-test-and-ci.yml:docker/docker-compose-ci-runner.yml
       COMPOSE_PROJECT_NAME: slow_${{ matrix.ci_node_index }}
@@ -658,7 +664,7 @@ jobs:
           SUITE: slow
           SHARD_INDEX: ${{ matrix.ci_node_index }}
           SHARD_TOTAL: ${{ matrix.ci_node_total }}
-          WORKERS_PER_VM: 12
+          WORKERS_PER_VM: 16
 
   unblock_deployment_from_buildkite:
     name: Unblock deployment from Buildkite

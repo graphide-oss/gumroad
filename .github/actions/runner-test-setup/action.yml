@@ -80,7 +80,7 @@ runs:
             'config/initializers/js-routes.rb', 'config/vite.json', 'config/vite/**',
             'config/currencies.json', 'lib/json_schemas/**', 'lib/tasks/**', 'Rakefile',
             'public/**', 'vendor/assets/**', 'patches/**', 'scripts/build_pages_tailwind.mjs',
-            'docker/base/**', 'docker/web/Dockerfile.test', '.github/workflows/tests.yml', 'bin/ci-test-asset-tasks',
+            'docker/base/**', 'docker/web/Dockerfile.test', 'bin/ci-test-asset-tasks',
             'package.json', 'package-lock.json', '.npmrc', 'tsconfig.json',
             'vite.config.ts', 'vite.config.widget.ts', 'postcss.config.js',
             'Gemfile.lock', '.ruby-version') }}
@@ -97,7 +97,7 @@ runs:
         key: >-
           runner-pages-tailwind-v1-${{ runner.os }}-${{ hashFiles(
             'scripts/build_pages_tailwind.mjs', 'app/javascript/stylesheets/pages_tailwind.css',
-            'package.json', 'package-lock.json', 'patches/**', '.github/workflows/tests.yml', 'bin/ci-test-asset-tasks') }}
+            'package.json', 'package-lock.json', 'patches/**', 'bin/ci-test-asset-tasks') }}
     # Cache the prepared MySQL dump (schema + seeds) so shards skip `rake db:setup`
     # and restore directly into per-worker databases in ~2 seconds.
     - name: Restore prepared test database dump

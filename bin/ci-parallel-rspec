@@ -234,6 +234,7 @@ for ((w = 0; w < WORKERS; w++)); do
         "LANG=C.UTF-8" \
         "TZ=UTC" \
         "RUBY_YJIT_ENABLE=1" \
+        "DISABLE_SPRING=1" \
         "RAILS_DISABLE_TEST_LOG=true" \
         "TEST_DATABASE_NAME=gumroad_test_${w}" \
         "DYNAMODB_TABLE_PREFIX=test_${w}_" \
