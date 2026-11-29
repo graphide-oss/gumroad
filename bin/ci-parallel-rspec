@@ -244,6 +244,9 @@ PY
 
 # 4. Launch all N workers in parallel inside their isolated network + mount namespaces.
 mkdir -p tmp/capybara log /tmp/rspec_logs /tmp/chrome
+# Provide a deterministic test SECRET_KEY_BASE up front so concurrent Rails boots
+# never race writing/reading Rails 8's tmp/local_secret.txt.
+TEST_SECRET_KEY_BASE="$(openssl rand -hex 64)"
 t2=$(date +%s)
 worker_pids=()
 
@@ -276,6 +279,7 @@ for ((w = 0; w < WORKERS; w++)); do
         "TZ=UTC" \
         "RUBY_YJIT_ENABLE=1" \
         "DISABLE_SPRING=1" \
+        "SECRET_KEY_BASE=${TEST_SECRET_KEY_BASE}" \
         "RAILS_DISABLE_TEST_LOG=true" \
         "TEST_DATABASE_NAME=gumroad_test_${w}" \
         "DYNAMODB_TABLE_PREFIX=test_${w}_" \

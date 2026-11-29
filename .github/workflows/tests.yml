@@ -539,6 +539,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/minitest_logs
+          export SECRET_KEY_BASE="$(openssl rand -hex 64)"
           pids=()
           for i in $(seq 0 15); do
             (
@@ -589,8 +590,8 @@ jobs:
     strategy:
       fail-fast: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
       matrix:
-        ci_node_total: [6]
-        ci_node_index: [0, 1, 2, 3, 4, 5]
+        ci_node_total: [8]
+        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
       COMPOSE_FILE: docker/docker-compose-test-and-ci.yml:docker/docker-compose-ci-runner.yml
       COMPOSE_PROJECT_NAME: fast_${{ matrix.ci_node_index }}
@@ -620,7 +621,7 @@ jobs:
           SUITE: fast
           SHARD_INDEX: ${{ matrix.ci_node_index }}
           SHARD_TOTAL: ${{ matrix.ci_node_total }}
-          WORKERS_PER_VM: 20
+          WORKERS_PER_VM: 14
 
   test_slow:
     name: Test Slow ${{ matrix.ci_node_index }}${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && ' (internal PR noop)' || '' }}
@@ -633,8 +634,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ci_node_total: [12]
-        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        ci_node_total: [16]
+        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     env:
       COMPOSE_FILE: docker/docker-compose-test-and-ci.yml:docker/docker-compose-ci-runner.yml
       COMPOSE_PROJECT_NAME: slow_${{ matrix.ci_node_index }}
@@ -664,7 +665,7 @@ jobs:
           SUITE: slow
           SHARD_INDEX: ${{ matrix.ci_node_index }}
           SHARD_TOTAL: ${{ matrix.ci_node_total }}
-          WORKERS_PER_VM: 16
+          WORKERS_PER_VM: 12
 
   test_fast_runner:
     name: Test Fast ${{ matrix.ci_node_index }}
@@ -675,8 +676,8 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        ci_node_total: [6]
-        ci_node_index: [0, 1, 2, 3, 4, 5]
+        ci_node_total: [8]
+        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
       COMPOSE_FILE: docker/docker-compose-test-and-ci.yml:docker/docker-compose-ci-runner.yml
       COMPOSE_PROJECT_NAME: fast_${{ matrix.ci_node_index }}
@@ -705,7 +706,7 @@ jobs:
           SUITE: fast
           SHARD_INDEX: ${{ matrix.ci_node_index }}
           SHARD_TOTAL: ${{ matrix.ci_node_total }}
-          WORKERS_PER_VM: 20
+          WORKERS_PER_VM: 14
 
   test_slow_runner:
     name: Test Slow ${{ matrix.ci_node_index }}
@@ -716,8 +717,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ci_node_total: [12]
-        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        ci_node_total: [16]
+        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     env:
       COMPOSE_FILE: docker/docker-compose-test-and-ci.yml:docker/docker-compose-ci-runner.yml
       COMPOSE_PROJECT_NAME: slow_${{ matrix.ci_node_index }}
@@ -746,7 +747,7 @@ jobs:
           SUITE: slow
           SHARD_INDEX: ${{ matrix.ci_node_index }}
           SHARD_TOTAL: ${{ matrix.ci_node_total }}
-          WORKERS_PER_VM: 16
+          WORKERS_PER_VM: 12
 
   unblock_deployment_from_buildkite:
     name: Unblock deployment from Buildkite
