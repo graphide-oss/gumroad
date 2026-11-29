@@ -6,17 +6,21 @@
 #   - Private Linux network namespace (its own 127.0.0.1:31337 for Puma/Capybara
 #     and Puffing Billy, with host service ports forwarded to 127.0.0.1 so
 #     WebMock's allow_localhost: true stays unchanged)
+#   - Private /tmp/chrome bind mount via mount namespace (isolates both Capybara
+#     and services like GenerateReceiptImageService that pass user-data-dir=/tmp/chrome)
 #   - Dedicated MySQL database (TEST_DATABASE_NAME=gumroad_test_<w>)
 #   - Dedicated Valkey/Redis database block (automatic via TestRedisIsolation)
 #   - Dedicated DynamoDB table prefix (DYNAMODB_TABLE_PREFIX=test_<w>_)
 #   - Dedicated Elasticsearch index suffix (ES_INDEX_SUFFIX=w<w>)
-#   - Dedicated Chrome user-data-dir and RSpec status file
+#   - Dedicated RSpec status file
+#   - MySQL server-global GET_LOCK specs pinned to worker 0 per VM so two workers
+#     on the same mysqld never race on the same named lock.
 set -euo pipefail
 
 SUITE="${SUITE:?SUITE must be 'fast' or 'slow'}"
 SHARD_INDEX="${SHARD_INDEX:?SHARD_INDEX required}"
 SHARD_TOTAL="${SHARD_TOTAL:?SHARD_TOTAL required}"
-WORKERS="${WORKERS_PER_VM:-12}"
+WORKERS="${WORKERS_PER_VM:-16}"
 PREPARED_DB_DUMP="${PREPARED_DB_DUMP:-/tmp/prepared_test_db.sql.gz}"
 
 GLOBAL_TOTAL=$((SHARD_TOTAL * WORKERS))
@@ -121,18 +125,28 @@ fi
 echo "Configured ${WORKERS} isolated network namespaces in $(($(date +%s) - t1))s"
 
 # 3. Partition specs deterministically across GLOBAL_TOTAL workers with 100% parity.
+#    - Global worker index is transposed: g = w * SHARD_TOTAL + SHARD_INDEX
+#      so consecutive examples of any large file spread across DIFFERENT VMs first.
+#    - Files below the large-file line threshold stay intact on one worker (LPT packed).
+#    - Specs that acquire MySQL server-global GET_LOCK are pinned to worker 0 across
+#      VMs so two workers sharing one mysqld never contend on the same named lock.
 PLAN_DIR="/tmp/rspec_plan_${SUITE}"
 rm -rf "$PLAN_DIR"
 mkdir -p "$PLAN_DIR"
 
-python3 - "$SUITE" "$SHARD_INDEX" "$WORKERS" "$GLOBAL_TOTAL" "$PLAN_DIR" <<'PY'
+python3 - "$SUITE" "$SHARD_INDEX" "$SHARD_TOTAL" "$WORKERS" "$PLAN_DIR" <<'PY'
 import os, sys
 
 suite = sys.argv[1]
 shard_idx = int(sys.argv[2])
-workers = int(sys.argv[3])
-global_total = int(sys.argv[4])
+shard_total = int(sys.argv[3])
+workers = int(sys.argv[4])
 plan_dir = sys.argv[5]
+global_total = shard_total * workers
+
+# Transposed global index: worker w on shard s has g = w * shard_total + s.
+def g_index(s, w):
+    return w * shard_total + s
 
 all_specs = []
 for root, _, files in os.walk("spec"):
@@ -148,81 +162,98 @@ for root, _, files in os.walk("spec"):
 
 all_specs.sort()
 
-if suite == "slow":
-    # Every worker loads all 365 request spec files and runs its CRC32 example slice.
-    with open(os.path.join(plan_dir, "all_files.txt"), "w") as f:
-        for p in all_specs:
+def uses_mysql_global_lock(path):
+    bn = os.path.basename(path)
+    if any(k in bn for k in (
+        "newsletter_retirement",
+        "newsletter_cutover",
+        "newsletter_opt_out",
+        "followers_newsletter_cancellation",
+        "migrate_newsletter_subscribers",
+        "post_blast_sending_follower_handoff",
+    )):
+        return True
+    return False
+
+large_thresh = 600 if suite == "slow" else 1000
+
+locked_files = []
+large_files = []
+normal_files = []
+
+for p in all_specs:
+    with open(p, "rb") as fh:
+        lines = fh.read().count(b"\n") + 1
+    if uses_mysql_global_lock(p):
+        locked_files.append((lines, p))
+    elif lines >= large_thresh:
+        large_files.append((lines, p))
+    else:
+        normal_files.append((lines, p))
+
+locked_files.sort(key=lambda x: (-x[0], x[1]))
+large_files.sort(key=lambda x: (-x[0], x[1]))
+normal_files.sort(key=lambda x: (-x[0], x[1]))
+
+with open(os.path.join(plan_dir, "large_files.txt"), "w") as f:
+    for _, p in large_files:
+        f.write(p + "\n")
+
+# Buckets indexed by global_idx g in 0..global_total-1.
+buckets = [[] for _ in range(global_total)]
+loads = [0] * global_total
+
+# Pin MySQL GET_LOCK specs strictly to worker 0 of each VM (g = 0..shard_total-1),
+# LPT balanced across VMs so no two workers on the same VM ever race on GET_LOCK.
+for lines, p in locked_files:
+    best_s = min(range(shard_total), key=lambda s: (loads[g_index(s, 0)], s))
+    g = g_index(best_s, 0)
+    buckets[g].append(p)
+    loads[g] += lines
+
+# LPT bin-pack all remaining normal files across all global_total workers.
+for lines, p in normal_files:
+    best_g = min(range(global_total), key=lambda i: (loads[i], i))
+    buckets[best_g].append(p)
+    loads[best_g] += lines
+
+for w in range(workers):
+    g = g_index(shard_idx, w)
+    worker_files = list(buckets[g]) + [p for _, p in large_files]
+    with open(os.path.join(plan_dir, f"worker_{w}.txt"), "w") as f:
+        for p in worker_files:
             f.write(p + "\n")
-    print(f"Plan (slow): {len(all_specs)} spec files, example-sharded across {global_total} global workers")
-else:
-    # Fast suite (1,908 files): split large files (>= 1,000 lines) by example across all
-    # global workers; LPT bin-pack remaining files across global workers so each worker
-    # loads only ~80 files instead of all 1,908.
-    LARGE_LINES = 1000
-    large_files = []
-    normal_files = []
-    for p in all_specs:
-        with open(p, "rb") as fh:
-            lines = fh.read().count(b"\n") + 1
-        if lines >= LARGE_LINES:
-            large_files.append((lines, p))
-        else:
-            normal_files.append((lines, p))
 
-    large_files.sort(key=lambda x: (-x[0], x[1]))
-    normal_files.sort(key=lambda x: (-x[0], x[1]))
-
-    with open(os.path.join(plan_dir, "large_files.txt"), "w") as f:
-        for _, p in large_files:
-            f.write(p + "\n")
-
-    buckets = [[] for _ in range(global_total)]
-    loads = [0] * global_total
-    for lines, p in normal_files:
-        best = min(range(global_total), key=lambda i: (loads[i], i))
-        buckets[best].append(p)
-        loads[best] += lines
-
-    for w in range(workers):
-        g = shard_idx * workers + w
-        worker_files = list(buckets[g]) + [p for _, p in large_files]
-        with open(os.path.join(plan_dir, f"worker_{w}.txt"), "w") as f:
-            for p in worker_files:
-                f.write(p + "\n")
-
-    print(
-        f"Plan (fast): {len(all_specs)} spec files "
-        f"({len(large_files)} large files example-sharded + {len(normal_files)} files LPT-packed "
-        f"across {global_total} global workers; bucket lines min={min(loads)} max={max(loads)})"
-    )
+print(
+    f"Plan ({suite}): {len(all_specs)} spec files "
+    f"({len(large_files)} large files example-sharded across {global_total} workers + "
+    f"{len(locked_files)} lock-pinned files on worker 0 + "
+    f"{len(normal_files)} normal files LPT-packed; bucket lines min={min(loads)} max={max(loads)})"
+)
 PY
 
-# 4. Launch all N workers in parallel inside their network namespaces.
-mkdir -p tmp/capybara log /tmp/rspec_logs
+# 4. Launch all N workers in parallel inside their isolated network + mount namespaces.
+mkdir -p tmp/capybara log /tmp/rspec_logs /tmp/chrome
 t2=$(date +%s)
 worker_pids=()
 
 for ((w = 0; w < WORKERS; w++)); do
-  g=$((SHARD_INDEX * WORKERS + w))
+  g=$((w * SHARD_TOTAL + SHARD_INDEX))
   log_file="/tmp/rspec_logs/worker_${w}.log"
+  rm -rf "/tmp/chrome_${w}"
   mkdir -p "/tmp/chrome_${w}"
 
   (
     wt0=$(date +%s)
-    if [ "$SUITE" = "slow" ]; then
-      mapfile -t spec_files < "${PLAN_DIR}/all_files.txt"
-      shard_env=(
-        "RSPEC_SHARD=${g}/${GLOBAL_TOTAL}"
-      )
-    else
-      mapfile -t spec_files < "${PLAN_DIR}/worker_${w}.txt"
-      shard_env=(
-        "RSPEC_SHARD_LARGE=${g}/${GLOBAL_TOTAL}"
-        "RSPEC_LARGE_FILES_LIST=${PLAN_DIR}/large_files.txt"
-      )
-    fi
+    mapfile -t spec_files < "${PLAN_DIR}/worker_${w}.txt"
 
+    rc=0
     sudo ip netns exec "ciw${w}" \
+      unshare -m --propagation private bash -c '
+        mount --bind "$1" /tmp/chrome
+        shift
+        exec "$@"
+      ' _ "/tmp/chrome_${w}" \
       sudo -E -u "$RUNNER_USER" -g "$RUNNER_GROUP" \
       env \
         "PATH=${PATH}" \
@@ -239,13 +270,13 @@ for ((w = 0; w < WORKERS; w++)); do
         "TEST_DATABASE_NAME=gumroad_test_${w}" \
         "DYNAMODB_TABLE_PREFIX=test_${w}_" \
         "ES_INDEX_SUFFIX=w${w}" \
-        "CHROME_USER_DATA_DIR=/tmp/chrome_${w}" \
+        "CHROME_USER_DATA_DIR=/tmp/chrome" \
         "RSPEC_STATUS_PATH=tmp/rspec_status_${w}.txt" \
         "CI_NODE_INDEX=${g}" \
-        "${shard_env[@]}" \
+        "RSPEC_SHARD_LARGE=${g}/${GLOBAL_TOTAL}" \
+        "RSPEC_LARGE_FILES_LIST=${PLAN_DIR}/large_files.txt" \
         bash -c "cd \"${WORKDIR}\" && exec bundle exec rspec --require ./bin/ci-rspec-shard.rb --format RSpec::Github::Formatter --tag ~skip --format progress \"\$@\"" _ "${spec_files[@]}" \
-        > "$log_file" 2>&1
-    rc=$?
+        > "$log_file" 2>&1 || rc=$?
     echo "$rc $(($(date +%s) - wt0))" > "/tmp/rspec_logs/worker_${w}.status"
     exit "$rc"
   ) &
@@ -267,7 +298,7 @@ max_w_sec=0
 
 echo "=== Worker Summary (suite=${SUITE} shard=${SHARD_INDEX}/${SHARD_TOTAL}, wall=$(($(date +%s) - t2))s) ==="
 for ((w = 0; w < WORKERS; w++)); do
-  g=$((SHARD_INDEX * WORKERS + w))
+  g=$((w * SHARD_TOTAL + SHARD_INDEX))
   read -r rc sec < "/tmp/rspec_logs/worker_${w}.status" 2>/dev/null || { rc=1; sec=0; }
   [ "$sec" -gt "$max_w_sec" ] && max_w_sec=$sec
   summary_line=$(grep -E '^[0-9]+ examples?, [0-9]+ failures?' "/tmp/rspec_logs/worker_${w}.log" | tail -n 1 || echo "(no summary line)")

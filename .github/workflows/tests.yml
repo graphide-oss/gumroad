@@ -666,6 +666,88 @@ jobs:
           SHARD_TOTAL: ${{ matrix.ci_node_total }}
           WORKERS_PER_VM: 16
 
+  test_fast_runner:
+    name: Test Fast ${{ matrix.ci_node_index }}
+    runs-on: graphide-linux-x64-32
+    needs: ci_gate
+    if: needs.ci_gate.outputs.full == 'true' && github.event_name == 'push' && github.ref != 'refs/heads/main'
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        ci_node_total: [6]
+        ci_node_index: [0, 1, 2, 3, 4, 5]
+    env:
+      COMPOSE_FILE: docker/docker-compose-test-and-ci.yml:docker/docker-compose-ci-runner.yml
+      COMPOSE_PROJECT_NAME: fast_${{ matrix.ci_node_index }}
+      RAILS_ENV: test
+      NODE_ENV: test
+      RAILS_LOG_LEVEL: info
+      IN_DOCKER: true
+      LANG: C.UTF-8
+      TZ: UTC
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - name: Prepare the runner
+        uses: ./.github/actions/runner-test-setup
+        with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-password: ${{ secrets.DOCKERHUB_PASSWORD }}
+          save-caches: ${{ matrix.ci_node_index == 0 }}
+      - name: Run tests
+        timeout-minutes: 15
+        run: bin/ci-parallel-rspec
+        env:
+          SUITE: fast
+          SHARD_INDEX: ${{ matrix.ci_node_index }}
+          SHARD_TOTAL: ${{ matrix.ci_node_total }}
+          WORKERS_PER_VM: 16
+
+  test_slow_runner:
+    name: Test Slow ${{ matrix.ci_node_index }}
+    runs-on: graphide-linux-x64-32
+    needs: ci_gate
+    if: needs.ci_gate.outputs.full == 'true' && github.event_name == 'push' && github.ref != 'refs/heads/main'
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        ci_node_total: [12]
+        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    env:
+      COMPOSE_FILE: docker/docker-compose-test-and-ci.yml:docker/docker-compose-ci-runner.yml
+      COMPOSE_PROJECT_NAME: slow_${{ matrix.ci_node_index }}
+      RAILS_ENV: test
+      NODE_ENV: test
+      RAILS_LOG_LEVEL: info
+      IN_DOCKER: true
+      LANG: C.UTF-8
+      TZ: UTC
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - name: Prepare the runner
+        uses: ./.github/actions/runner-test-setup
+        with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-password: ${{ secrets.DOCKERHUB_PASSWORD }}
+          save-caches: false
+      - name: Run tests
+        timeout-minutes: 25
+        run: bin/ci-parallel-rspec
+        env:
+          SUITE: slow
+          SHARD_INDEX: ${{ matrix.ci_node_index }}
+          SHARD_TOTAL: ${{ matrix.ci_node_total }}
+          WORKERS_PER_VM: 16
+
   unblock_deployment_from_buildkite:
     name: Unblock deployment from Buildkite
     runs-on: graphide-linux-x64-16
