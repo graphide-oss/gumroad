@@ -4,9 +4,11 @@ description: >-
   services, the test database and the test assets.
 inputs:
   dockerhub-username:
-    required: true
+    required: false
+    default: ""
   dockerhub-password:
-    required: true
+    required: false
+    default: ""
   save-caches:
     description: Save the asset caches this run built. One shard per run is enough.
     default: "false"
@@ -14,6 +16,7 @@ runs:
   using: composite
   steps:
     - name: Login to Docker Hub
+      if: inputs.dockerhub-username != '' && inputs.dockerhub-password != ''
       uses: nick-fields/retry@v3
       with:
         timeout_seconds: 120
@@ -30,6 +33,7 @@ runs:
       shell: bash
     # Saved by the typecheck job on main, so apt downloads nothing on a hit.
     - name: Restore the test packages
+      id: test_packages
       uses: actions/cache/restore@v4
       with:
         path: ~/test-packages
@@ -94,10 +98,27 @@ runs:
           runner-pages-tailwind-v1-${{ runner.os }}-${{ hashFiles(
             'scripts/build_pages_tailwind.mjs', 'app/javascript/stylesheets/pages_tailwind.css',
             'package.json', 'package-lock.json', 'patches/**', '.github/workflows/tests.yml', 'bin/ci-test-asset-tasks') }}
+    # Cache the prepared MySQL dump (schema + seeds) so shards skip `rake db:setup`
+    # and restore directly into per-worker databases in ~2 seconds.
+    - name: Restore prepared test database dump
+      id: prepared_db
+      uses: actions/cache/restore@v4
+      with:
+        path: /tmp/prepared_test_db.sql.gz
+        key: prepared-test-db-v1-${{ runner.os }}-${{ hashFiles('db/schema.rb', 'db/seeds.rb', 'db/seeds/**') }}
+    - name: Restore js:export outputs
+      id: js_export
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          app/javascript/utils/routes.js
+          app/javascript/utils/routes.d.ts
+          app/javascript/json_schemas
+        key: js-export-v1-${{ runner.os }}-${{ hashFiles('config/routes.rb', 'config/routes/**', 'config/initializers/js-routes.rb', 'lib/json_schemas/**', 'lib/tasks/js_export.rake') }}
     - name: Prepare test database and assets
       shell: bash
       run: |
-        for _ in $(seq 1 90); do [ -f /tmp/compose.status ] && break; sleep 2; done
+        for _ in $(seq 1 90); do [ -f /tmp/compose.status ] && break; sleep 1; done
         cat /tmp/compose.log
         [ "$(cat /tmp/compose.status 2>/dev/null)" = 0 ] || { echo "docker compose up did not finish"; exit 1; }
         # Over TCP: during its first start, MySQL answers on the socket before it
@@ -110,20 +131,39 @@ runs:
             ready=true
             break
           fi
-          sleep 2
+          sleep 1
         done
         [ "$ready" = true ] || { echo "MySQL, Elasticsearch or MinIO did not become ready"; exit 1; }
-        # The same preparation the build job bakes into the test image (the
-        # database, the Vite test build, the widget bundles and the pages CSS), in
-        # one Rails boot as docker/web/compile_assets.sh does, building only what
-        # the caches above lacked. npm ci already ran above.
-        bundle exec rake js:export db:setup $(bin/ci-test-asset-tasks)
+
+        tasks=""
+        [ "${JS_EXPORT_RESTORED:-}" = true ] || tasks="js:export"
+        [ "${DB_DUMP_RESTORED:-}" = true ] && [ -s /tmp/prepared_test_db.sql.gz ] || tasks="$tasks db:setup"
+        asset_tasks=$(bin/ci-test-asset-tasks)
+        [ -z "$asset_tasks" ] || tasks="$tasks $asset_tasks"
+        tasks="${tasks# }"
+
+        if [ -n "$tasks" ]; then
+          echo "Running rake tasks: $tasks"
+          bundle exec rake $tasks
+        else
+          echo "All caches hit (js:export, prepared_db, pages_tailwind, test_assets); skipping Rails boot!"
+        fi
+
+        if [ "${DB_DUMP_RESTORED:-}" != true ] || [ ! -s /tmp/prepared_test_db.sql.gz ]; then
+          docker compose exec -T db_test mysqldump --protocol=tcp -h127.0.0.1 -uroot -ppassword \
+            --single-transaction --set-gtid-purged=OFF --quick gumroad_test \
+            | gzip > /tmp/prepared_test_db.sql.gz
+          echo "Saved prepared test database dump ($(du -h /tmp/prepared_test_db.sql.gz | cut -f1))"
+        fi
+
         # docker wait prints the exit code instead of returning it.
         copy_status=$(docker wait "$(docker compose ps -aq copyfixturefiles)")
         [ "$copy_status" = 0 ] || { docker compose logs copyfixturefiles; exit 1; }
       env:
         PAGES_RESTORED: ${{ steps.pages_tailwind.outputs.cache-hit }}
         VITE_RESTORED: ${{ steps.test_assets.outputs.cache-hit }}
+        DB_DUMP_RESTORED: ${{ steps.prepared_db.outputs.cache-hit }}
+        JS_EXPORT_RESTORED: ${{ steps.js_export.outputs.cache-hit }}
     - uses: actions/cache/save@v4
       if: steps.pages_tailwind.outputs.cache-hit != 'true' && inputs.save-caches == 'true'
       with:
@@ -143,3 +183,16 @@ runs:
           public/js/gumroad-embed-bundle.js
           public/js/build-player-indexeddb-bundle.js
         key: ${{ steps.test_assets.outputs.cache-primary-key }}
+    - uses: actions/cache/save@v4
+      if: steps.prepared_db.outputs.cache-hit != 'true' && inputs.save-caches == 'true'
+      with:
+        path: /tmp/prepared_test_db.sql.gz
+        key: ${{ steps.prepared_db.outputs.cache-primary-key }}
+    - uses: actions/cache/save@v4
+      if: steps.js_export.outputs.cache-hit != 'true' && inputs.save-caches == 'true'
+      with:
+        path: |
+          app/javascript/utils/routes.js
+          app/javascript/utils/routes.d.ts
+          app/javascript/json_schemas
+        key: ${{ steps.js_export.outputs.cache-primary-key }}

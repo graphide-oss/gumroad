@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# Runs RSpec across N parallel workers inside a single CI VM.
+#
+# Each worker gets full isolation so Gumroad's test suite runs with identical
+# assertions and zero skipped tests:
+#   - Private Linux network namespace (its own 127.0.0.1:31337 for Puma/Capybara
+#     and Puffing Billy, with host service ports forwarded to 127.0.0.1 so
+#     WebMock's allow_localhost: true stays unchanged)
+#   - Dedicated MySQL database (TEST_DATABASE_NAME=gumroad_test_<w>)
+#   - Dedicated Valkey/Redis database block (automatic via TestRedisIsolation)
+#   - Dedicated DynamoDB table prefix (DYNAMODB_TABLE_PREFIX=test_<w>_)
+#   - Dedicated Elasticsearch index suffix (ES_INDEX_SUFFIX=w<w>)
+#   - Dedicated Chrome user-data-dir and RSpec status file
+set -euo pipefail
+
+SUITE="${SUITE:?SUITE must be 'fast' or 'slow'}"
+SHARD_INDEX="${SHARD_INDEX:?SHARD_INDEX required}"
+SHARD_TOTAL="${SHARD_TOTAL:?SHARD_TOTAL required}"
+WORKERS="${WORKERS_PER_VM:-12}"
+PREPARED_DB_DUMP="${PREPARED_DB_DUMP:-/tmp/prepared_test_db.sql.gz}"
+
+GLOBAL_TOTAL=$((SHARD_TOTAL * WORKERS))
+RUNNER_USER="$(id -un)"
+RUNNER_GROUP="$(id -gn)"
+WORKDIR="$(pwd)"
+
+echo "=== Parallel RSpec: suite=${SUITE} shard=${SHARD_INDEX}/${SHARD_TOTAL} workers=${WORKERS} (global_total=${GLOBAL_TOTAL}) ==="
+
+# 1. Provision N isolated MySQL databases in parallel from the prepared dump.
+t0=$(date +%s)
+gunzip -c "$PREPARED_DB_DUMP" > /tmp/prepared_test_db.sql
+sql_create=""
+for ((w = 0; w < WORKERS; w++)); do
+  sql_create+="DROP DATABASE IF EXISTS gumroad_test_${w}; CREATE DATABASE gumroad_test_${w};"
+done
+docker compose exec -T db_test mysql --protocol=tcp -h127.0.0.1 -uroot -ppassword -e "$sql_create"
+
+db_pids=()
+for ((w = 0; w < WORKERS; w++)); do
+  docker compose exec -T db_test mysql --protocol=tcp -h127.0.0.1 -uroot -ppassword "gumroad_test_${w}" < /tmp/prepared_test_db.sql &
+  db_pids+=($!)
+done
+db_fail=0
+for pid in "${db_pids[@]}"; do
+  wait "$pid" || db_fail=1
+done
+rm -f /tmp/prepared_test_db.sql
+[ "$db_fail" -eq 0 ] || { echo "::error::Failed to restore one or more worker MySQL databases"; exit 1; }
+echo "Provisioned ${WORKERS} MySQL databases in $(($(date +%s) - t0))s"
+
+# 2. Set up isolated Linux network namespaces so every worker owns 127.0.0.1:31337
+#    while reaching shared host services (MySQL/Valkey/DynamoDB/MinIO/ES/Memcached)
+#    on localhost via DNAT over a private bridge.
+t1=$(date +%s)
+DNS_SERVERS=$(grep -E '^nameserver\s+' /run/systemd/resolve/resolv.conf 2>/dev/null | grep -v '127\.' || true)
+if [ -z "$DNS_SERVERS" ]; then
+  DNS_SERVERS=$'nameserver 1.1.1.1\nnameserver 8.8.8.8'
+fi
+
+sudo bash -s "$WORKERS" "$DNS_SERVERS" <<'NETSETUP'
+set -euo pipefail
+WORKERS=$1
+DNS_SERVERS=$2
+
+sysctl -qw net.ipv4.ip_forward=1
+sysctl -qw net.ipv4.conf.all.route_localnet=1
+
+ip link show br-ci >/dev/null 2>&1 || {
+  ip link add name br-ci type bridge
+  ip addr add 10.200.0.1/24 dev br-ci
+  ip link set br-ci up
+}
+
+iptables -C INPUT -i br-ci -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i br-ci -j ACCEPT
+iptables -C FORWARD -i br-ci -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i br-ci -j ACCEPT
+iptables -C FORWARD -o br-ci -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o br-ci -j ACCEPT
+if iptables -L DOCKER-USER >/dev/null 2>&1; then
+  iptables -C DOCKER-USER -i br-ci -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -i br-ci -j ACCEPT
+  iptables -C DOCKER-USER -o br-ci -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -o br-ci -j ACCEPT
+fi
+iptables -t nat -C POSTROUTING -s 10.200.0.0/24 ! -o br-ci -j MASQUERADE 2>/dev/null || \
+  iptables -t nat -A POSTROUTING -s 10.200.0.0/24 ! -o br-ci -j MASQUERADE
+
+for ((w = 0; w < WORKERS; w++)); do
+  ns="ciw${w}"
+  ip netns del "$ns" 2>/dev/null || true
+  ip link del "vethh${w}" 2>/dev/null || true
+
+  mkdir -p "/etc/netns/${ns}"
+  printf '%s\n' "$DNS_SERVERS" > "/etc/netns/${ns}/resolv.conf"
+
+  ip netns add "$ns"
+  ip link add "vethh${w}" type veth peer name "vethg${w}"
+  ip link set "vethh${w}" master br-ci
+  ip link set "vethh${w}" up
+  ip link set "vethg${w}" netns "$ns"
+
+  ip netns exec "$ns" bash -c "
+    set -euo pipefail
+    ip link set lo up
+    ip link set vethg${w} name eth0
+    ip addr add 10.200.0.$((10 + w))/24 dev eth0
+    ip link set eth0 up
+    ip route add default via 10.200.0.1
+    sysctl -qw net.ipv4.conf.all.route_localnet=1
+    sysctl -qw net.ipv4.conf.eth0.route_localnet=1
+    iptables -t nat -A OUTPUT -d 127.0.0.1 -p tcp -m multiport --dports 3306,6379,8002,9000,9200,11211 -j DNAT --to-destination 10.200.0.1
+    iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
+  "
+done
+NETSETUP
+
+# Sanity check netns connectivity before launching workers.
+if ! sudo ip netns exec ciw0 curl -fsS http://127.0.0.1:9200/_cluster/health >/dev/null 2>&1 \
+   || ! sudo ip netns exec ciw0 curl -fsS http://127.0.0.1:9000/minio/health/ready >/dev/null 2>&1; then
+  echo "::error::Netns connectivity check failed"
+  sudo ip netns exec ciw0 ip addr || true
+  sudo ip netns exec ciw0 iptables -t nat -L -n -v || true
+  exit 1
+fi
+echo "Configured ${WORKERS} isolated network namespaces in $(($(date +%s) - t1))s"
+
+# 3. Partition specs deterministically across GLOBAL_TOTAL workers with 100% parity.
+PLAN_DIR="/tmp/rspec_plan_${SUITE}"
+rm -rf "$PLAN_DIR"
+mkdir -p "$PLAN_DIR"
+
+python3 - "$SUITE" "$SHARD_INDEX" "$WORKERS" "$GLOBAL_TOTAL" "$PLAN_DIR" <<'PY'
+import os, sys
+
+suite = sys.argv[1]
+shard_idx = int(sys.argv[2])
+workers = int(sys.argv[3])
+global_total = int(sys.argv[4])
+plan_dir = sys.argv[5]
+
+all_specs = []
+for root, _, files in os.walk("spec"):
+    for fn in files:
+        if not fn.endswith("_spec.rb"):
+            continue
+        p = os.path.join(root, fn)
+        is_req = p.startswith("spec/requests/")
+        if suite == "slow" and is_req:
+            all_specs.append(p)
+        elif suite == "fast" and not is_req:
+            all_specs.append(p)
+
+all_specs.sort()
+
+if suite == "slow":
+    # Every worker loads all 365 request spec files and runs its CRC32 example slice.
+    with open(os.path.join(plan_dir, "all_files.txt"), "w") as f:
+        for p in all_specs:
+            f.write(p + "\n")
+    print(f"Plan (slow): {len(all_specs)} spec files, example-sharded across {global_total} global workers")
+else:
+    # Fast suite (1,908 files): split large files (>= 1,000 lines) by example across all
+    # global workers; LPT bin-pack remaining files across global workers so each worker
+    # loads only ~80 files instead of all 1,908.
+    LARGE_LINES = 1000
+    large_files = []
+    normal_files = []
+    for p in all_specs:
+        with open(p, "rb") as fh:
+            lines = fh.read().count(b"\n") + 1
+        if lines >= LARGE_LINES:
+            large_files.append((lines, p))
+        else:
+            normal_files.append((lines, p))
+
+    large_files.sort(key=lambda x: (-x[0], x[1]))
+    normal_files.sort(key=lambda x: (-x[0], x[1]))
+
+    with open(os.path.join(plan_dir, "large_files.txt"), "w") as f:
+        for _, p in large_files:
+            f.write(p + "\n")
+
+    buckets = [[] for _ in range(global_total)]
+    loads = [0] * global_total
+    for lines, p in normal_files:
+        best = min(range(global_total), key=lambda i: (loads[i], i))
+        buckets[best].append(p)
+        loads[best] += lines
+
+    for w in range(workers):
+        g = shard_idx * workers + w
+        worker_files = list(buckets[g]) + [p for _, p in large_files]
+        with open(os.path.join(plan_dir, f"worker_{w}.txt"), "w") as f:
+            for p in worker_files:
+                f.write(p + "\n")
+
+    print(
+        f"Plan (fast): {len(all_specs)} spec files "
+        f"({len(large_files)} large files example-sharded + {len(normal_files)} files LPT-packed "
+        f"across {global_total} global workers; bucket lines min={min(loads)} max={max(loads)})"
+    )
+PY
+
+# 4. Launch all N workers in parallel inside their network namespaces.
+mkdir -p tmp/capybara log /tmp/rspec_logs
+t2=$(date +%s)
+worker_pids=()
+
+for ((w = 0; w < WORKERS; w++)); do
+  g=$((SHARD_INDEX * WORKERS + w))
+  log_file="/tmp/rspec_logs/worker_${w}.log"
+  mkdir -p "/tmp/chrome_${w}"
+
+  (
+    wt0=$(date +%s)
+    if [ "$SUITE" = "slow" ]; then
+      mapfile -t spec_files < "${PLAN_DIR}/all_files.txt"
+      shard_env=(
+        "RSPEC_SHARD=${g}/${GLOBAL_TOTAL}"
+      )
+    else
+      mapfile -t spec_files < "${PLAN_DIR}/worker_${w}.txt"
+      shard_env=(
+        "RSPEC_SHARD_LARGE=${g}/${GLOBAL_TOTAL}"
+        "RSPEC_LARGE_FILES_LIST=${PLAN_DIR}/large_files.txt"
+      )
+    fi
+
+    sudo ip netns exec "ciw${w}" \
+      sudo -E -u "$RUNNER_USER" -g "$RUNNER_GROUP" \
+      env \
+        "PATH=${PATH}" \
+        "HOME=${HOME}" \
+        "RAILS_ENV=test" \
+        "NODE_ENV=test" \
+        "CI=true" \
+        "IN_DOCKER=true" \
+        "LANG=C.UTF-8" \
+        "TZ=UTC" \
+        "RUBY_YJIT_ENABLE=1" \
+        "RAILS_DISABLE_TEST_LOG=true" \
+        "TEST_DATABASE_NAME=gumroad_test_${w}" \
+        "DYNAMODB_TABLE_PREFIX=test_${w}_" \
+        "ES_INDEX_SUFFIX=w${w}" \
+        "CHROME_USER_DATA_DIR=/tmp/chrome_${w}" \
+        "RSPEC_STATUS_PATH=tmp/rspec_status_${w}.txt" \
+        "CI_NODE_INDEX=${g}" \
+        "${shard_env[@]}" \
+        bash -c "cd \"${WORKDIR}\" && exec bundle exec rspec --require ./bin/ci-rspec-shard.rb --format RSpec::Github::Formatter --tag ~skip --format progress \"\$@\"" _ "${spec_files[@]}" \
+        > "$log_file" 2>&1
+    rc=$?
+    echo "$rc $(($(date +%s) - wt0))" > "/tmp/rspec_logs/worker_${w}.status"
+    exit "$rc"
+  ) &
+  worker_pids+=($!)
+done
+
+overall_rc=0
+for ((w = 0; w < WORKERS; w++)); do
+  if ! wait "${worker_pids[$w]}"; then
+    overall_rc=1
+  fi
+done
+
+# 5. Summarize every worker and aggregate total examples/failures for parity verification.
+total_examples=0
+total_failures=0
+total_pending=0
+max_w_sec=0
+
+echo "=== Worker Summary (suite=${SUITE} shard=${SHARD_INDEX}/${SHARD_TOTAL}, wall=$(($(date +%s) - t2))s) ==="
+for ((w = 0; w < WORKERS; w++)); do
+  g=$((SHARD_INDEX * WORKERS + w))
+  read -r rc sec < "/tmp/rspec_logs/worker_${w}.status" 2>/dev/null || { rc=1; sec=0; }
+  [ "$sec" -gt "$max_w_sec" ] && max_w_sec=$sec
+  summary_line=$(grep -E '^[0-9]+ examples?, [0-9]+ failures?' "/tmp/rspec_logs/worker_${w}.log" | tail -n 1 || echo "(no summary line)")
+  echo "  worker ${w} (global ${g}/${GLOBAL_TOTAL}): exit=${rc} time=${sec}s | ${summary_line}"
+  if [[ "$summary_line" =~ ([0-9]+)\ example.*,\ ([0-9]+)\ failure ]]; then
+    total_examples=$((total_examples + BASH_REMATCH[1]))
+    total_failures=$((total_failures + BASH_REMATCH[2]))
+  fi
+  if [[ "$summary_line" =~ ([0-9]+)\ pending ]]; then
+    total_pending=$((total_pending + BASH_REMATCH[1]))
+  fi
+done
+echo "=== Shard ${SHARD_INDEX}/${SHARD_TOTAL} Totals: ${total_examples} examples, ${total_failures} failures, ${total_pending} pending (max worker ${max_w_sec}s) ==="
+
+if [ "$overall_rc" -ne 0 ]; then
+  echo "=== Failing Worker Logs ==="
+  for ((w = 0; w < WORKERS; w++)); do
+    read -r rc _ < "/tmp/rspec_logs/worker_${w}.status" 2>/dev/null || rc=1
+    if [ "$rc" -ne 0 ]; then
+      echo "--- Worker ${w} (exit ${rc}) ---"
+      tail -n 200 "/tmp/rspec_logs/worker_${w}.log" || true
+    fi
+  done
+  exit "$overall_rc"
+fi

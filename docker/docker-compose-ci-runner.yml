@@ -1,11 +1,28 @@
 # Layered over docker-compose-test-and-ci.yml for spec jobs that run on the CI
 # runner instead of in the test image: publishes each service on the fixed
-# localhost port that .env.test expects.
+# localhost port that .env.test expects and tunes services for multi-worker
+# in-VM execution.
 services:
   db_test:
+    tmpfs:
+      - /var/lib/mysql:size=4G
     ports:
       - "3306:3306"
+    command:
+      - "mysqld"
+      - "--mysql-native-password=ON"
+      - "--authentication-policy=*:mysql_native_password"
+      - "--collation-server=utf8mb4_unicode_ci"
+      - "--character-set-server=utf8mb4"
+      - "--innodb-flush-log-at-trx-commit=0"
+      - "--innodb-doublewrite=0"
+      - "--sync-binlog=0"
+      - "--innodb-flush-method=nosync"
+      - "--skip-log-bin"
+      - "--max-connections=1000"
+      - "--innodb-buffer-pool-size=1G"
   redis:
+    command: [ "valkey-server", "--databases", "256" ]
     ports:
       - "6379:6379"
   dynamodb:
@@ -14,6 +31,18 @@ services:
   elasticsearch:
     ports:
       - "9200:9200"
+    environment:
+      - "ES_JAVA_OPTS=-Xms1536m -Xmx1536m"
+      - "discovery.type=single-node"
+  memcached:
+    ports:
+      - "11211:11211"
   minio:
     ports:
       - "9000:9000"
+    healthcheck:
+      test: [ "CMD", "mc", "ready", "local" ]
+      interval: 1s
+      timeout: 5s
+      retries: 30
+      start_period: 1s

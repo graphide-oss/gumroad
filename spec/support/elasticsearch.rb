@@ -73,8 +73,10 @@ class ElasticsearchSetup
 
     # Ensure indices are ready: same settings, same mapping, zero documents
     models = [Link, Purchase, Installment, ConfirmedFollowerEvent, ProductPageView, AudienceMember]
+    index_suffix = ENV["ES_INDEX_SUFFIX"].to_s
+    es_suffix = index_suffix.empty? ? "test" : "test-#{index_suffix}"
     models.each do |model|
-      model.index_name("#{model.name.parameterize}-test")
+      model.index_name("#{model.name.parameterize}-#{es_suffix}")
     end
 
     all_mappings_and_settings = EsClient.indices.get(index: models.map(&:index_name), ignore_unavailable: true)

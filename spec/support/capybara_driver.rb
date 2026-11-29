@@ -50,6 +50,7 @@ Capybara.register_driver :mobile_chrome do |app|
 end
 
 def docker_browser_args
+  chrome_user_data_dir = ENV.fetch("CHROME_USER_DATA_DIR", "/tmp/chrome")
   args = [
     "--headless",
     "--no-sandbox",
@@ -57,7 +58,7 @@ def docker_browser_args
     "--disable-setuid-sandbox",
     "--disable-dev-shm-usage",
     "--disable-popup-blocking",
-    "--user-data-dir=/tmp/chrome",
+    "--user-data-dir=#{chrome_user_data_dir}",
     # Workaround https://bugs.chromium.org/p/chromedriver/issues/detail?id=2650&q=load&sort=-id&colspec=ID%20Status%20Pri%20Owner%20Summary
     "--disable-site-isolation-trials",
     *test_host_resolver_args,

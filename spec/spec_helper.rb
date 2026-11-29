@@ -266,7 +266,7 @@ RSpec.configure do |config|
   config.use_transactional_fixtures = true
   config.filter_run_when_matching :focus
   config.filter_run_excluding benchmark: true unless config.inclusion_filter.rules.key?(:benchmark)
-  config.example_status_persistence_file_path = Rails.root.join("tmp", "rspec_status.txt").to_s
+  config.example_status_persistence_file_path = ENV.fetch("RSPEC_STATUS_PATH", Rails.root.join("tmp", "rspec_status.txt").to_s)
   config.include ActiveSupport::Testing::TimeHelpers
 
   if BUILDING_ON_CI
