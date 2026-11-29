@@ -417,8 +417,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ci_node_total: [1]
-        ci_node_index: [0]
+        ci_node_total: [2]
+        ci_node_index: [0, 1]
 
     env:
       RAILS_ENV: test
@@ -540,12 +540,17 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/minitest_logs
           export SECRET_KEY_BASE="$(openssl rand -hex 64)"
+          NODE_INDEX="${{ matrix.ci_node_index }}"
+          NODE_TOTAL="${{ matrix.ci_node_total }}"
+          WORKERS=16
+          GLOBAL_TOTAL=$((NODE_TOTAL * WORKERS))
           pids=()
-          for i in $(seq 0 15); do
+          for i in $(seq 0 $((WORKERS - 1))); do
+            g=$((NODE_INDEX * WORKERS + i))
             (
               TEST_DATABASE_NAME="gumroad_test_${i}" \
               DYNAMODB_TABLE_PREFIX="test_${i}_" \
-              MINITEST_SHARD="${i}/16" \
+              MINITEST_SHARD="${g}/${GLOBAL_TOTAL}" \
               RUBY_YJIT_ENABLE=1 \
               DISABLE_SPRING=1 \
               RAILS_DISABLE_TEST_LOG=true \
@@ -559,11 +564,12 @@ jobs:
           total_assertions=0
           total_failures=0
           total_errors=0
-          for i in $(seq 0 15); do
+          for i in $(seq 0 $((WORKERS - 1))); do
+            g=$((NODE_INDEX * WORKERS + i))
             s_rc=0
             wait "${pids[$i]}" || s_rc=$?
             line=$(grep -E '[0-9]+ runs, [0-9]+ assertions' "/tmp/minitest_logs/shard_${i}.log" | tail -n 1 || echo "(no summary)")
-            echo "  minitest shard ${i}/16: exit=${s_rc} | ${line}"
+            echo "  minitest shard ${g}/${GLOBAL_TOTAL}: exit=${s_rc} | ${line}"
             if [[ "$line" =~ ([0-9]+)\ runs,\ ([0-9]+)\ assertions,\ ([0-9]+)\ failures,\ ([0-9]+)\ errors ]]; then
               total_runs=$((total_runs + BASH_REMATCH[1]))
               total_assertions=$((total_assertions + BASH_REMATCH[2]))
@@ -571,7 +577,7 @@ jobs:
               total_errors=$((total_errors + BASH_REMATCH[4]))
             fi
             if [ "$s_rc" -ne 0 ]; then
-              echo "--- Minitest shard ${i} failure log ---"
+              echo "--- Minitest shard ${g} failure log ---"
               tail -n 120 "/tmp/minitest_logs/shard_${i}.log" || true
               rc=1
             fi
@@ -590,8 +596,8 @@ jobs:
     strategy:
       fail-fast: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
       matrix:
-        ci_node_total: [8]
-        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7]
+        ci_node_total: [12]
+        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     env:
       COMPOSE_FILE: docker/docker-compose-test-and-ci.yml:docker/docker-compose-ci-runner.yml
       COMPOSE_PROJECT_NAME: fast_${{ matrix.ci_node_index }}
@@ -634,8 +640,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ci_node_total: [16]
-        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        ci_node_total: [24]
+        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
     env:
       COMPOSE_FILE: docker/docker-compose-test-and-ci.yml:docker/docker-compose-ci-runner.yml
       COMPOSE_PROJECT_NAME: slow_${{ matrix.ci_node_index }}
@@ -676,8 +682,8 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        ci_node_total: [8]
-        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7]
+        ci_node_total: [12]
+        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     env:
       COMPOSE_FILE: docker/docker-compose-test-and-ci.yml:docker/docker-compose-ci-runner.yml
       COMPOSE_PROJECT_NAME: fast_${{ matrix.ci_node_index }}
@@ -717,8 +723,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ci_node_total: [16]
-        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        ci_node_total: [24]
+        ci_node_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
     env:
       COMPOSE_FILE: docker/docker-compose-test-and-ci.yml:docker/docker-compose-ci-runner.yml
       COMPOSE_PROJECT_NAME: slow_${{ matrix.ci_node_index }}

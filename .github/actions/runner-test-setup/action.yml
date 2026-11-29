@@ -38,8 +38,10 @@ runs:
       with:
         path: ~/test-packages
         key: test-packages-v1-${{ runner.os }}-${{ hashFiles('bin/ci-test-packages') }}
-    - name: Install system packages
-      run: bin/ci-test-packages install ~/test-packages
+    # Run package install in the background so it overlaps with Ruby/Node setup
+    # and asset/DB cache restores; "Prepare test database and assets" waits for it.
+    - name: Install system packages (async)
+      run: (bin/ci-test-packages install ~/test-packages > /tmp/packages.log 2>&1; echo $? > /tmp/packages.status) &
       shell: bash
     - name: Set up Ruby
       uses: ruby/setup-ruby@v1
@@ -159,6 +161,9 @@ runs:
         # docker wait prints the exit code instead of returning it.
         copy_status=$(docker wait "$(docker compose ps -aq copyfixturefiles)")
         [ "$copy_status" = 0 ] || { docker compose logs copyfixturefiles; exit 1; }
+
+        for _ in $(seq 1 120); do [ -f /tmp/packages.status ] && break; sleep 1; done
+        [ "$(cat /tmp/packages.status 2>/dev/null)" = 0 ] || { cat /tmp/packages.log; echo "bin/ci-test-packages install failed"; exit 1; }
       env:
         PAGES_RESTORED: ${{ steps.pages_tailwind.outputs.cache-hit }}
         VITE_RESTORED: ${{ steps.test_assets.outputs.cache-hit }}
