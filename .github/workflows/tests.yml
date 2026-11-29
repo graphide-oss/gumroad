@@ -620,7 +620,7 @@ jobs:
           SUITE: fast
           SHARD_INDEX: ${{ matrix.ci_node_index }}
           SHARD_TOTAL: ${{ matrix.ci_node_total }}
-          WORKERS_PER_VM: 16
+          WORKERS_PER_VM: 20
 
   test_slow:
     name: Test Slow ${{ matrix.ci_node_index }}${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && ' (internal PR noop)' || '' }}
@@ -705,7 +705,7 @@ jobs:
           SUITE: fast
           SHARD_INDEX: ${{ matrix.ci_node_index }}
           SHARD_TOTAL: ${{ matrix.ci_node_total }}
-          WORKERS_PER_VM: 16
+          WORKERS_PER_VM: 20
 
   test_slow_runner:
     name: Test Slow ${{ matrix.ci_node_index }}
@@ -750,7 +750,7 @@ jobs:
 
   unblock_deployment_from_buildkite:
     name: Unblock deployment from Buildkite
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-32
     needs: [run_scope, reuse_scope, test_fast, test_slow, test_minitest]
     if: |
       always() &&

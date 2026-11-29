@@ -175,7 +175,15 @@ def uses_mysql_global_lock(path):
         return True
     return False
 
-large_thresh = 600 if suite == "slow" else 1000
+# Small set of request specs that share intra-file state / fixtures when split
+# across concurrent workers on the same VM; keep each file intact on one worker.
+KEEP_INTACT_REQUEST_FILES = {
+    "spec/requests/product_build_player_spec.rb",
+    "spec/requests/products/edit/integrations/circle_integrations_spec.rb",
+    "spec/requests/analytics/sales_spec.rb",
+}
+
+large_thresh = 0 if suite == "slow" else 400
 
 locked_files = []
 large_files = []
@@ -186,6 +194,8 @@ for p in all_specs:
         lines = fh.read().count(b"\n") + 1
     if uses_mysql_global_lock(p):
         locked_files.append((lines, p))
+    elif p in KEEP_INTACT_REQUEST_FILES:
+        normal_files.append((lines, p))
     elif lines >= large_thresh:
         large_files.append((lines, p))
     else:
