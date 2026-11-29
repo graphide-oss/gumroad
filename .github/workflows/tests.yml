@@ -385,8 +385,7 @@ jobs:
             "ruby spec/bin/unblock_buildkite_deploy_test.rb"
             "ruby spec/bin/revert_red_main_decision_test.rb"
             "ruby spec/bin/vitest_ci_test.rb"
-            "bash .buildkite/scripts/main_asset_cache_save_test.sh"
-            "bash .buildkite/scripts/main_asset_cache_compile_test.sh"
+            "bash .buildkite/scripts/main_asset_cache_save_test.sh && bash .buildkite/scripts/main_asset_cache_compile_test.sh"
             "bash .buildkite/scripts/prescale_web_clusters_test.sh"
           )
           mkdir -p /tmp/selftests
@@ -423,7 +422,6 @@ jobs:
 
     env:
       RAILS_ENV: test
-      BUNDLE_GEMS__CONTRIBSYS__COM: ${{ secrets.BUNDLE_GEMS__CONTRIBSYS__COM }}
 
     steps:
       - name: Start services
